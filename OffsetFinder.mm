@@ -257,27 +257,36 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
     return inst;
 }
 
+- (UIWindowScene *)activeWindowScene {
+    UIWindowScene *fallback = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
+        if (!fallback) fallback = ws;
+    }
+    return fallback;
+}
+
 - (void)attach {
     if (self.overlayWindow) return;
-    UIWindowScene *scene = nil;
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if ([s isKindOfClass:[UIWindowScene class]] &&
-            s.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene *)s;
-            break;
-        }
+    UIWindowScene *scene = [self activeWindowScene];
+    if (!scene) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self attach];
+        });
+        return;
     }
-    CGRect bounds = UIScreen.mainScreen.bounds;
-    self.overlayWindow = scene ? [[AstrixOffsetWindow alloc] initWithWindowScene:scene]
-                               : [[AstrixOffsetWindow alloc] initWithFrame:bounds];
+    CGRect bounds = scene.coordinateSpace.bounds;
+    self.overlayWindow = [[AstrixOffsetWindow alloc] initWithWindowScene:scene];
     self.overlayWindow.frame = bounds;
-    self.overlayWindow.windowLevel = UIWindowLevelAlert + 100;
+    self.overlayWindow.windowLevel = UIWindowLevelAlert + 500;
     self.overlayWindow.backgroundColor = UIColor.clearColor;
     self.overlayWindow.rootViewController = self;
     self.overlayWindow.hidden = NO;
 
     self.toggleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.toggleBtn.frame = CGRectMake(16, 120, 48, 48);
+    self.toggleBtn.frame = CGRectMake(16, 200, 48, 48);
     self.toggleBtn.layer.cornerRadius = 24;
     self.toggleBtn.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.9];
     self.toggleBtn.layer.borderWidth = 1.5;
@@ -425,7 +434,13 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
 
 __attribute__((constructor))
 static void OffsetFinderEntry(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(__unused NSNotification *note) {
+        [[AstrixOffsetFinderVC shared] attach];
+    }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [[AstrixOffsetFinderVC shared] attach];
     });
 }
