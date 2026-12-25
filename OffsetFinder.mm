@@ -1,0 +1,431 @@
+// OffsetFinder.mm
+// Runtime Mach-O AOB & Heap Offset Finder for Flutter iOS (App.framework/App)
+// Build: xcrun -sdk iphoneos clang++ -arch arm64 -shared -fobjc-arc -framework UIKit -framework Foundation -o OffsetFinder.dylib OffsetFinder.mm
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach/mach.h>
+#import <mach/vm_map.h>
+#include <stdint.h>
+#include <string.h>
+#include <vector>
+
+namespace {
+
+struct AppMachOInfo {
+    bool found = false;
+    const struct mach_header_64 *header = nullptr;
+    intptr_t slide = 0;
+    uintptr_t textStart = 0;
+    size_t textSize = 0;
+    uintptr_t dataEndRva = 0;
+};
+
+struct AOBPattern {
+    const char *name;
+    const char *pattern; // space-separated hex bytes, "??" for wildcard
+    int32_t patchOffset; // offset from match start to target instruction
+};
+
+// Masked AOB signatures extracted from kiemhiep (App.framework/App v1.38.0)
+static const AOBPattern kPatterns[] = {
+    {
+        "Damage_Multiplier",
+        "f1 2a 80 d2 03 68 71 fc 60 20 61 1e ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? 60 1c a3 4e a0 83 1a fc",
+        16
+    },
+    {
+        "Drop_Site_1",
+        "44 00 80 d2 0d 00 00 14 a1 83 5f f8 ?? ?? ?? ?? ?? ?? ?? ?? 71 9f 40 91 20 5a 47 fd 00 20 61 1e 6d 00 00 54",
+        16
+    },
+    {
+        "Drop_Site_2",
+        "04 12 91 9a a1 83 5f f8 a4 83 1b f8 ?? ?? ?? ?? ?? ?? ?? ?? 20 05 20 37 61 1b 7d fd 20 20 60 1e ad 01 00 54",
+        16
+    },
+    {
+        "Drop_Site_3",
+        "26 ff ff 17 e2 03 09 aa a1 83 5f f8 ?? ?? ?? ?? ?? ?? ?? ?? 60 1f 7d fd 00 20 61 1e 0d 0a 00 54 a2 83 5d f8",
+        16
+    },
+    {
+        "Drop_Site_4",
+        "e0 03 03 aa 09 00 00 14 a1 83 5f f8 ?? ?? ?? ?? ?? ?? ?? ?? 71 27 40 91 20 32 44 fd 00 20 61 1e ed 0a 00 54",
+        16
+    },
+    {
+        "Drop_Site_5",
+        "41 68 71 f8 01 03 20 36 a1 83 5f f8 ?? ?? ?? ?? ?? ?? ?? ?? 64 27 40 91 84 d8 42 f9 ?? ?? ?? ?? e1 03 00 aa",
+        16
+    },
+    {
+        "EXP_Multiplier",
+        "61 72 40 f8 23 00 62 9e 64 08 61 1e 81 28 62 1e ?? ?? ?? ?? a2 03 1b fc 14 f0 42 f8 9f 8e 01 f1 ab 13 00 54",
+        16
+    },
+    {
+        "GodMode_InDmg",
+        "e0 03 01 aa a1 03 1e f8 e1 03 02 aa a2 83 1d f8 ?? ?? ?? ?? 82 f0 41 f8 83 70 43 f8 70 a3 40 91 10 d2 41 f9",
+        16
+    },
+    {
+        "FreeIAP_Check_1",
+        "a0 03 57 f8 a1 83 16 f8 20 70 00 f8 b0 03 58 f8 ?? ?? ?? ?? de 97 41 f9 fe 41 00 a9 ?? ?? ?? ?? 80 01 20 37",
+        16
+    },
+    {
+        "FreeIAP_Check_2",
+        "e1 03 05 aa e2 03 04 aa a5 03 1d f8 ?? ?? ?? ?? ?? ?? ?? ?? e0 03 16 aa ?? ?? ?? ?? 40 3b 40 f9 00 f0 50 f9",
+        16
+    }
+};
+
+AppMachOInfo InspectAppFramework() {
+    AppMachOInfo info;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "App.framework/App")) continue;
+
+        const struct mach_header_64 *hdr =
+            reinterpret_cast<const struct mach_header_64 *>(_dyld_get_image_header(i));
+        if (!hdr || hdr->magic != MH_MAGIC_64) break;
+
+        info.found = true;
+        info.header = hdr;
+        info.slide = _dyld_get_image_vmaddr_slide(i);
+
+        const uint8_t *cmdPtr = reinterpret_cast<const uint8_t *>(hdr + 1);
+        for (uint32_t c = 0; c < hdr->ncmds; c++) {
+            const struct load_command *lc = reinterpret_cast<const struct load_command *>(cmdPtr);
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg =
+                    reinterpret_cast<const struct segment_command_64 *>(cmdPtr);
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    const struct section_64 *sec =
+                        reinterpret_cast<const struct section_64 *>(seg + 1);
+                    for (uint32_t s = 0; s < seg->nsects; s++) {
+                        if (strcmp(sec[s].sectname, "__text") == 0) {
+                            info.textStart = static_cast<uintptr_t>(sec[s].addr) + info.slide;
+                            info.textSize = static_cast<size_t>(sec[s].size);
+                        }
+                    }
+                } else if (strcmp(seg->segname, "__DATA") == 0) {
+                    info.dataEndRva = static_cast<uintptr_t>(seg->vmaddr + seg->vmsize);
+                }
+            }
+            cmdPtr += lc->cmdsize;
+        }
+        break;
+    }
+    return info;
+}
+
+bool ParsePattern(const char *str, std::vector<uint8_t> &bytes, std::vector<uint8_t> &mask) {
+    bytes.clear();
+    mask.clear();
+    const char *p = str;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (p[0] == '?' && p[1] == '?') {
+            bytes.push_back(0);
+            mask.push_back(0);
+            p += 2;
+        } else {
+            char buf[3] = { p[0], p[1], 0 };
+            bytes.push_back(static_cast<uint8_t>(strtoul(buf, nullptr, 16)));
+            mask.push_back(1);
+            p += (p[1] ? 2 : 1);
+        }
+    }
+    return !bytes.empty();
+}
+
+std::vector<uintptr_t> ScanAOB(uintptr_t start, size_t size, const char *patternStr, size_t maxHits = 8) {
+    std::vector<uintptr_t> results;
+    std::vector<uint8_t> pat, msk;
+    if (!ParsePattern(patternStr, pat, msk) || size < pat.size()) return results;
+
+    const uint8_t *mem = reinterpret_cast<const uint8_t *>(start);
+    const size_t n = pat.size();
+    for (size_t i = 0; i <= size - n; i += 4) { // ARM64 instructions are 4-byte aligned
+        bool ok = true;
+        for (size_t j = 0; j < n; j++) {
+            if (msk[j] && mem[i + j] != pat[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            results.push_back(start + i);
+            if (results.size() >= maxHits) break;
+        }
+    }
+    return results;
+}
+
+// Self-task heap scanner for live double values (works without jailbreak)
+std::vector<uintptr_t> gHeapCandidates;
+
+std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
+    std::vector<uintptr_t> hits;
+    if (nextScan && !gHeapCandidates.empty()) {
+        for (uintptr_t addr : gHeapCandidates) {
+            vm_size_t outSize = 0;
+            double val = 0.0;
+            if (vm_read_overwrite(mach_task_self(), addr, sizeof(double),
+                                  reinterpret_cast<vm_address_t>(&val), &outSize) == KERN_SUCCESS) {
+                if (fabs(val - target) < 0.001) {
+                    hits.push_back(addr);
+                }
+            }
+        }
+        gHeapCandidates = hits;
+        return hits;
+    }
+
+    vm_address_t addr = 0;
+    vm_size_t size = 0;
+    while (true) {
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t objName = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                        reinterpret_cast<vm_region_info_t>(&info), &count, &objName);
+        if (kr != KERN_SUCCESS) break;
+
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE) &&
+            size > 0 && size <= 64 * 1024 * 1024) {
+            const size_t chunk = 65536;
+            std::vector<uint8_t> buf(chunk);
+            for (vm_size_t off = 0; off < size; off += chunk) {
+                vm_size_t toRead = (size - off < chunk) ? (size - off) : chunk;
+                vm_size_t outRead = 0;
+                if (vm_read_overwrite(mach_task_self(), addr + off, toRead,
+                                      reinterpret_cast<vm_address_t>(buf.data()), &outRead) == KERN_SUCCESS) {
+                    for (vm_size_t b = 0; b + sizeof(double) <= outRead; b += 8) {
+                        double v = *reinterpret_cast<double *>(buf.data() + b);
+                        if (fabs(v - target) < 0.001) {
+                            hits.push_back(addr + off + b);
+                            if (hits.size() >= 5000) {
+                                gHeapCandidates = hits;
+                                return hits;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        addr += size;
+    }
+    gHeapCandidates = hits;
+    return hits;
+}
+
+} // namespace
+
+@interface AstrixOffsetWindow : UIWindow
+@end
+
+@implementation AstrixOffsetWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit == self || hit == self.rootViewController.view) return nil;
+    return hit;
+}
+@end
+
+@interface AstrixOffsetFinderVC : UIViewController
+@property (nonatomic, strong) AstrixOffsetWindow *overlayWindow;
+@property (nonatomic, strong) UIView *panel;
+@property (nonatomic, strong) UIButton *toggleBtn;
+@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UITextField *heapInput;
+@property (nonatomic, copy) NSString *lastReport;
+@end
+
+@implementation AstrixOffsetFinderVC
+
++ (instancetype)shared {
+    static AstrixOffsetFinderVC *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [AstrixOffsetFinderVC new]; });
+    return inst;
+}
+
+- (void)attach {
+    if (self.overlayWindow) return;
+    UIWindowScene *scene = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]] &&
+            s.activationState == UISceneActivationStateForegroundActive) {
+            scene = (UIWindowScene *)s;
+            break;
+        }
+    }
+    CGRect bounds = UIScreen.mainScreen.bounds;
+    self.overlayWindow = scene ? [[AstrixOffsetWindow alloc] initWithWindowScene:scene]
+                               : [[AstrixOffsetWindow alloc] initWithFrame:bounds];
+    self.overlayWindow.frame = bounds;
+    self.overlayWindow.windowLevel = UIWindowLevelAlert + 100;
+    self.overlayWindow.backgroundColor = UIColor.clearColor;
+    self.overlayWindow.rootViewController = self;
+    self.overlayWindow.hidden = NO;
+
+    self.toggleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.toggleBtn.frame = CGRectMake(16, 120, 48, 48);
+    self.toggleBtn.layer.cornerRadius = 24;
+    self.toggleBtn.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.9];
+    self.toggleBtn.layer.borderWidth = 1.5;
+    self.toggleBtn.layer.borderColor = UIColor.cyanColor.CGColor;
+    [self.toggleBtn setTitle:@"OF" forState:UIControlStateNormal];
+    [self.toggleBtn setTitleColor:UIColor.cyanColor forState:UIControlStateNormal];
+    self.toggleBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    [self.toggleBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [self.toggleBtn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panView:)]];
+    [self.view addSubview:self.toggleBtn];
+
+    self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 180, 320, 380)];
+    self.panel.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.13 alpha:0.95];
+    self.panel.layer.cornerRadius = 12;
+    self.panel.layer.borderWidth = 1;
+    self.panel.layer.borderColor = UIColor.cyanColor.CGColor;
+    self.panel.hidden = YES;
+    [self.panel addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panView:)]];
+    [self.view addSubview:self.panel];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 296, 24)];
+    title.text = @"Astrix Offset Finder (Runtime)";
+    title.textColor = UIColor.cyanColor;
+    title.font = [UIFont boldSystemFontOfSize:14];
+    [self.panel addSubview:title];
+
+    UIButton *startBtn = [self makeBtn:@"Start AOB Scan" frame:CGRectMake(12, 38, 142, 34) color:UIColor.systemGreenColor action:@selector(runAOBScan)];
+    UIButton *copyBtn  = [self makeBtn:@"Copy Report" frame:CGRectMake(164, 38, 144, 34) color:UIColor.systemBlueColor action:@selector(copyReport)];
+    [self.panel addSubview:startBtn];
+    [self.panel addSubview:copyBtn];
+
+    self.heapInput = [[UITextField alloc] initWithFrame:CGRectMake(12, 80, 120, 32)];
+    self.heapInput.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
+    self.heapInput.textColor = UIColor.whiteColor;
+    self.heapInput.font = [UIFont systemFontOfSize:12];
+    self.heapInput.placeholder = @"double val";
+    self.heapInput.keyboardType = UIKeyboardTypeDecimalPad;
+    self.heapInput.layer.cornerRadius = 6;
+    [self.panel addSubview:self.heapInput];
+
+    UIButton *firstBtn = [self makeBtn:@"First" frame:CGRectMake(140, 80, 80, 32) color:UIColor.systemOrangeColor action:@selector(runHeapFirst)];
+    UIButton *nextBtn  = [self makeBtn:@"Next" frame:CGRectMake(228, 80, 80, 32) color:UIColor.systemPurpleColor action:@selector(runHeapNext)];
+    [self.panel addSubview:firstBtn];
+    [self.panel addSubview:nextBtn];
+
+    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(12, 120, 296, 248)];
+    self.logView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.4];
+    self.logView.textColor = UIColor.whiteColor;
+    self.logView.font = [UIFont fontWithName:@"Menlo" size:10.5];
+    self.logView.editable = NO;
+    self.logView.layer.cornerRadius = 6;
+    self.logView.text = @"Press 'Start AOB Scan' to inspect App.framework/App.";
+    [self.panel addSubview:self.logView];
+}
+
+- (UIButton *)makeBtn:(NSString *)title frame:(CGRect)frame color:(UIColor *)color action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = frame;
+    b.backgroundColor = [color colorWithAlphaComponent:0.25];
+    b.layer.cornerRadius = 6;
+    b.layer.borderWidth = 1;
+    b.layer.borderColor = color.CGColor;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)togglePanel {
+    self.panel.hidden = !self.panel.hidden;
+}
+
+- (void)panView:(UIPanGestureRecognizer *)pan {
+    CGPoint delta = [pan translationInView:self.view];
+    pan.view.center = CGPointMake(pan.view.center.x + delta.x, pan.view.center.y + delta.y);
+    [pan setTranslation:CGPointZero inView:self.view];
+}
+
+- (void)runAOBScan {
+    self.logView.text = @"Scanning App.framework/App __TEXT.__text...\n";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        AppMachOInfo info = InspectAppFramework();
+        NSMutableString *out = [NSMutableString string];
+        if (!info.found) {
+            [out appendString:@"ERROR: App.framework/App not loaded.\n"];
+        } else {
+            [out appendFormat:@"App Header : %p\n", info.header];
+            [out appendFormat:@"ASLR Slide : 0x%lx\n", (long)info.slide];
+            [out appendFormat:@"__text     : 0x%lx (size 0x%zx)\n", (unsigned long)(info.textStart - info.slide), info.textSize];
+            [out appendFormat:@"__DATA end : 0x%lx (cave: 0x%lx)\n\n", (unsigned long)info.dataEndRva, (unsigned long)(info.dataEndRva - 0x30)];
+
+            size_t count = sizeof(kPatterns) / sizeof(kPatterns[0]);
+            for (size_t i = 0; i < count; i++) {
+                auto hits = ScanAOB(info.textStart, info.textSize, kPatterns[i].pattern);
+                if (hits.empty()) {
+                    [out appendFormat:@"[MISS] %s\n", kPatterns[i].name];
+                } else {
+                    for (uintptr_t h : hits) {
+                        uintptr_t rva = (h - info.slide) + kPatterns[i].patchOffset;
+                        [out appendFormat:@"[HIT ] %-18s RVA=0x%lx\n", kPatterns[i].name, (unsigned long)rva];
+                    }
+                }
+            }
+        }
+
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *path = [docs stringByAppendingPathComponent:@"astrix_offsets.txt"];
+        [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.lastReport = out;
+            self.logView.text = [NSString stringWithFormat:@"%@\nSaved: %@", out, path];
+        });
+    });
+}
+
+- (void)runHeapFirst { [self runHeapWithNext:NO]; }
+- (void)runHeapNext  { [self runHeapWithNext:YES]; }
+
+- (void)runHeapWithNext:(BOOL)next {
+    [self.heapInput resignFirstResponder];
+    double target = self.heapInput.text.doubleValue;
+    self.logView.text = [NSString stringWithFormat:@"Heap %@ scan for %.4f...\n", next ? @"NEXT" : @"FIRST", target];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        auto hits = ScanHeapDouble(target, next);
+        NSMutableString *out = [NSMutableString stringWithFormat:@"Found %zu double matches:\n", hits.size()];
+        for (size_t i = 0; i < hits.size() && i < 40; i++) {
+            [out appendFormat:@"  0x%lx\n", (unsigned long)hits[i]];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.lastReport = out;
+            self.logView.text = out;
+        });
+    });
+}
+
+- (void)copyReport {
+    if (self.lastReport.length) {
+        UIPasteboard.generalPasteboard.string = self.lastReport;
+    }
+}
+
+@end
+
+__attribute__((constructor))
+static void OffsetFinderEntry(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [[AstrixOffsetFinderVC shared] attach];
+    });
+}
