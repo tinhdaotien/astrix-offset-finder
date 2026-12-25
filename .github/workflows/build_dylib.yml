@@ -1,0 +1,36 @@
+name: Build OffsetFinder.dylib (iOS ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "OffsetFinder.mm"
+      - ".github/workflows/build_dylib.yml"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile OffsetFinder.dylib
+        run: |
+          xcrun -sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -shared \
+            -fobjc-arc \
+            -framework UIKit \
+            -framework Foundation \
+            -install_name @rpath/OffsetFinder.dylib \
+            -o OffsetFinder.dylib \
+            OffsetFinder.mm
+          codesign -f -s - OffsetFinder.dylib
+          file OffsetFinder.dylib
+          otool -L OffsetFinder.dylib
+
+      - name: Upload OffsetFinder.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: OffsetFinder-dylib
+          path: OffsetFinder.dylib
