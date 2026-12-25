@@ -22,6 +22,8 @@ jobs:
             -fobjc-arc \
             -framework UIKit \
             -framework Foundation \
+            -framework CoreGraphics \
+            -framework QuartzCore \
             -install_name @rpath/OffsetFinder.dylib \
             -o OffsetFinder.dylib \
             OffsetFinder.mm
