@@ -474,14 +474,37 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
 }
 
 - (void)runDumpSave {
-    self.logView.text = @"Inspecting NSUserDefaults, Documents & Library...\n";
+    self.logView.text = @"Inspecting hero_slot_* JSON & NSUserDefaults...\n";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableString *out = [NSMutableString string];
-        [out appendString:@"=== NSUserDefaults (Game / Flutter) ===\n"];
         NSDictionary *defs = [NSUserDefaults.standardUserDefaults dictionaryRepresentation];
+
+        [out appendString:@"=== FULL HERO SLOTS (JSON) ===\n"];
+        for (int s = 0; s < 3; s++) {
+            NSString *key = [NSString stringWithFormat:@"flutter.hero_slot_%d", s];
+            id raw = defs[key];
+            if (!raw) continue;
+            [out appendFormat:@"\n--- %@ ---\n", key];
+            if ([raw isKindOfClass:[NSString class]]) {
+                NSData *d = [(NSString *)raw dataUsingEncoding:NSUTF8StringEncoding];
+                id json = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+                if (json) {
+                    NSData *pretty = [NSJSONSerialization dataWithJSONObject:json options:NSJSONWritingPrettyPrinted error:nil];
+                    NSString *pStr = pretty ? [[NSString alloc] initWithData:pretty encoding:NSUTF8StringEncoding] : nil;
+                    [out appendFormat:@"%@\n", pStr ?: raw];
+                } else {
+                    [out appendFormat:@"%@\n", raw];
+                }
+            } else {
+                [out appendFormat:@"%@\n", raw];
+            }
+        }
+
+        [out appendString:@"\n=== Other Game Keys ===\n"];
         NSArray *keys = [defs.allKeys sortedArrayUsingSelector:@selector(compare:)];
         for (NSString *k in keys) {
             if ([k hasPrefix:@"Apple"] || [k hasPrefix:@"NS"] || [k hasPrefix:@"AK"] || [k hasPrefix:@"WebKit"]) continue;
+            if ([k hasPrefix:@"flutter.hero_slot_"]) continue;
             NSString *valStr = [[defs[k] description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
             if (valStr.length > 140) valStr = [[valStr substringToIndex:140] stringByAppendingString:@"..."];
             [out appendFormat:@"• %@ = %@\n", k, valStr];
