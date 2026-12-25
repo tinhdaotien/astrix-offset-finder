@@ -373,9 +373,11 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
     title.font = [UIFont boldSystemFontOfSize:14];
     [self.panel addSubview:title];
 
-    UIButton *startBtn = [self makeBtn:@"Start AOB Scan" frame:CGRectMake(12, 38, 142, 34) color:UIColor.systemGreenColor action:@selector(runAOBScan)];
-    UIButton *copyBtn  = [self makeBtn:@"Copy Report" frame:CGRectMake(164, 38, 144, 34) color:UIColor.systemBlueColor action:@selector(copyReport)];
+    UIButton *startBtn = [self makeBtn:@"AOB Scan"  frame:CGRectMake(12,  38, 94, 34) color:UIColor.systemGreenColor action:@selector(runAOBScan)];
+    UIButton *saveBtn  = [self makeBtn:@"Dump Save" frame:CGRectMake(113, 38, 94, 34) color:UIColor.systemTealColor  action:@selector(runDumpSave)];
+    UIButton *copyBtn  = [self makeBtn:@"Copy"      frame:CGRectMake(214, 38, 94, 34) color:UIColor.systemBlueColor  action:@selector(copyReport)];
     [self.panel addSubview:startBtn];
+    [self.panel addSubview:saveBtn];
     [self.panel addSubview:copyBtn];
 
     self.typeSeg = [[UISegmentedControl alloc] initWithItems:@[@"Double", @"Smi64", @"Smi32", @"Int32"]];
@@ -467,6 +469,61 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
         dispatch_async(dispatch_get_main_queue(), ^{
             self.lastReport = out;
             self.logView.text = [NSString stringWithFormat:@"%@\nSaved: %@", out, path];
+        });
+    });
+}
+
+- (void)runDumpSave {
+    self.logView.text = @"Inspecting NSUserDefaults, Documents & Library...\n";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableString *out = [NSMutableString string];
+        [out appendString:@"=== NSUserDefaults (Game / Flutter) ===\n"];
+        NSDictionary *defs = [NSUserDefaults.standardUserDefaults dictionaryRepresentation];
+        NSArray *keys = [defs.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in keys) {
+            if ([k hasPrefix:@"Apple"] || [k hasPrefix:@"NS"] || [k hasPrefix:@"AK"] || [k hasPrefix:@"WebKit"]) continue;
+            NSString *valStr = [[defs[k] description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            if (valStr.length > 140) valStr = [[valStr substringToIndex:140] stringByAppendingString:@"..."];
+            [out appendFormat:@"• %@ = %@\n", k, valStr];
+        }
+
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSArray<NSString *> *roots = @[
+            NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"",
+            NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject ?: @""
+        ];
+        [out appendString:@"\n=== Local Save Files ===\n"];
+        for (NSString *root in roots) {
+            if (!root.length) continue;
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:root];
+            NSString *rel = nil;
+            while ((rel = [en nextObject])) {
+                NSString *full = [root stringByAppendingPathComponent:rel];
+                NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+                if ([attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+                    [out appendFormat:@"• %@ (%llu bytes)\n", rel, [attrs[NSFileSize] unsignedLongLongValue]];
+                }
+            }
+        }
+
+        [out appendString:@"\n=== Loaded App Images ===\n"];
+        uint32_t cnt = _dyld_image_count();
+        for (uint32_t i = 0; i < cnt; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (!nm) continue;
+            if (strstr(nm, ".app/")) {
+                const char *base = strrchr(nm, '/');
+                [out appendFormat:@"• %-24s slide=0x%lx\n", base ? base + 1 : nm, (long)_dyld_get_image_vmaddr_slide(i)];
+            }
+        }
+
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *path = [docs stringByAppendingPathComponent:@"astrix_save_dump.txt"];
+        [out writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.lastReport = out;
+            self.logView.text = out;
         });
     });
 }
