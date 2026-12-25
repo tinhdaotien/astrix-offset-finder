@@ -168,26 +168,51 @@ std::vector<uintptr_t> ScanAOB(uintptr_t start, size_t size, const char *pattern
     return results;
 }
 
-// Self-task heap scanner for live double values (works without jailbreak)
+// Self-task heap scanner for live Dart values (Double / Smi64 / Smi32 / Int32)
+enum HeapScanType : NSInteger {
+    HeapTypeDouble = 0,
+    HeapTypeSmi64  = 1,
+    HeapTypeSmi32  = 2,
+    HeapTypeInt32  = 3,
+};
+
 std::vector<uintptr_t> gHeapCandidates;
 
-std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
+static bool MatchAtAddress(uintptr_t addr, double targetD, int64_t targetI, HeapScanType type) {
+    vm_size_t outSize = 0;
+    uint8_t raw[8] = {0};
+    size_t sz = (type == HeapTypeDouble || type == HeapTypeSmi64) ? 8 : 4;
+    if (vm_read_overwrite(mach_task_self(), addr, sz, reinterpret_cast<vm_address_t>(raw), &outSize) != KERN_SUCCESS || outSize != sz) {
+        return false;
+    }
+    if (type == HeapTypeDouble) {
+        double v = *reinterpret_cast<double *>(raw);
+        return fabs(v - targetD) < 0.001;
+    } else if (type == HeapTypeSmi64) {
+        int64_t v = *reinterpret_cast<int64_t *>(raw);
+        return v == (targetI << 1);
+    } else if (type == HeapTypeSmi32) {
+        int32_t v = *reinterpret_cast<int32_t *>(raw);
+        return v == static_cast<int32_t>(targetI << 1);
+    } else {
+        int32_t v = *reinterpret_cast<int32_t *>(raw);
+        return v == static_cast<int32_t>(targetI);
+    }
+}
+
+std::vector<uintptr_t> ScanHeap(double targetD, int64_t targetI, HeapScanType type, bool nextScan) {
     std::vector<uintptr_t> hits;
     if (nextScan && !gHeapCandidates.empty()) {
         for (uintptr_t addr : gHeapCandidates) {
-            vm_size_t outSize = 0;
-            double val = 0.0;
-            if (vm_read_overwrite(mach_task_self(), addr, sizeof(double),
-                                  reinterpret_cast<vm_address_t>(&val), &outSize) == KERN_SUCCESS) {
-                if (fabs(val - target) < 0.001) {
-                    hits.push_back(addr);
-                }
+            if (MatchAtAddress(addr, targetD, targetI, type)) {
+                hits.push_back(addr);
             }
         }
         gHeapCandidates = hits;
         return hits;
     }
 
+    size_t step = (type == HeapTypeDouble || type == HeapTypeSmi64) ? 8 : 4;
     vm_address_t addr = 0;
     vm_size_t size = 0;
     while (true) {
@@ -207,11 +232,24 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
                 vm_size_t outRead = 0;
                 if (vm_read_overwrite(mach_task_self(), addr + off, toRead,
                                       reinterpret_cast<vm_address_t>(buf.data()), &outRead) == KERN_SUCCESS) {
-                    for (vm_size_t b = 0; b + sizeof(double) <= outRead; b += 8) {
-                        double v = *reinterpret_cast<double *>(buf.data() + b);
-                        if (fabs(v - target) < 0.001) {
+                    for (vm_size_t b = 0; b + step <= outRead; b += step) {
+                        bool ok = false;
+                        if (type == HeapTypeDouble) {
+                            double v = *reinterpret_cast<double *>(buf.data() + b);
+                            ok = (fabs(v - targetD) < 0.001);
+                        } else if (type == HeapTypeSmi64) {
+                            int64_t v = *reinterpret_cast<int64_t *>(buf.data() + b);
+                            ok = (v == (targetI << 1));
+                        } else if (type == HeapTypeSmi32) {
+                            int32_t v = *reinterpret_cast<int32_t *>(buf.data() + b);
+                            ok = (v == static_cast<int32_t>(targetI << 1));
+                        } else {
+                            int32_t v = *reinterpret_cast<int32_t *>(buf.data() + b);
+                            ok = (v == static_cast<int32_t>(targetI));
+                        }
+                        if (ok) {
                             hits.push_back(addr + off + b);
-                            if (hits.size() >= 5000) {
+                            if (hits.size() >= 200000) {
                                 gHeapCandidates = hits;
                                 return hits;
                             }
@@ -224,6 +262,27 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
     }
     gHeapCandidates = hits;
     return hits;
+}
+
+size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
+    size_t written = 0;
+    for (uintptr_t addr : gHeapCandidates) {
+        kern_return_t kr = KERN_FAILURE;
+        if (type == HeapTypeDouble) {
+            kr = vm_write(mach_task_self(), addr, reinterpret_cast<vm_offset_t>(&targetD), sizeof(double));
+        } else if (type == HeapTypeSmi64) {
+            int64_t v = (targetI << 1);
+            kr = vm_write(mach_task_self(), addr, reinterpret_cast<vm_offset_t>(&v), sizeof(int64_t));
+        } else if (type == HeapTypeSmi32) {
+            int32_t v = static_cast<int32_t>(targetI << 1);
+            kr = vm_write(mach_task_self(), addr, reinterpret_cast<vm_offset_t>(&v), sizeof(int32_t));
+        } else {
+            int32_t v = static_cast<int32_t>(targetI);
+            kr = vm_write(mach_task_self(), addr, reinterpret_cast<vm_offset_t>(&v), sizeof(int32_t));
+        }
+        if (kr == KERN_SUCCESS) written++;
+    }
+    return written;
 }
 
 } // namespace
@@ -245,6 +304,7 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
 @property (nonatomic, strong) UIButton *toggleBtn;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UITextField *heapInput;
+@property (nonatomic, strong) UISegmentedControl *typeSeg;
 @property (nonatomic, copy) NSString *lastReport;
 @end
 
@@ -298,7 +358,7 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
     [self.toggleBtn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panView:)]];
     [self.view addSubview:self.toggleBtn];
 
-    self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 180, 320, 380)];
+    self.panel = [[UIView alloc] initWithFrame:CGRectMake(20, 160, 320, 412)];
     self.panel.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.13 alpha:0.95];
     self.panel.layer.cornerRadius = 12;
     self.panel.layer.borderWidth = 1;
@@ -318,21 +378,28 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
     [self.panel addSubview:startBtn];
     [self.panel addSubview:copyBtn];
 
-    self.heapInput = [[UITextField alloc] initWithFrame:CGRectMake(12, 80, 120, 32)];
+    self.typeSeg = [[UISegmentedControl alloc] initWithItems:@[@"Double", @"Smi64", @"Smi32", @"Int32"]];
+    self.typeSeg.frame = CGRectMake(12, 78, 296, 28);
+    self.typeSeg.selectedSegmentIndex = 1; // Default Smi64 (Dart int)
+    [self.panel addSubview:self.typeSeg];
+
+    self.heapInput = [[UITextField alloc] initWithFrame:CGRectMake(12, 112, 92, 32)];
     self.heapInput.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
     self.heapInput.textColor = UIColor.whiteColor;
     self.heapInput.font = [UIFont systemFontOfSize:12];
-    self.heapInput.placeholder = @"double val";
+    self.heapInput.placeholder = @"value";
     self.heapInput.keyboardType = UIKeyboardTypeDecimalPad;
     self.heapInput.layer.cornerRadius = 6;
     [self.panel addSubview:self.heapInput];
 
-    UIButton *firstBtn = [self makeBtn:@"First" frame:CGRectMake(140, 80, 80, 32) color:UIColor.systemOrangeColor action:@selector(runHeapFirst)];
-    UIButton *nextBtn  = [self makeBtn:@"Next" frame:CGRectMake(228, 80, 80, 32) color:UIColor.systemPurpleColor action:@selector(runHeapNext)];
+    UIButton *firstBtn = [self makeBtn:@"First" frame:CGRectMake(110, 112, 62, 32) color:UIColor.systemOrangeColor action:@selector(runHeapFirst)];
+    UIButton *nextBtn  = [self makeBtn:@"Next"  frame:CGRectMake(178, 112, 62, 32) color:UIColor.systemPurpleColor action:@selector(runHeapNext)];
+    UIButton *setBtn   = [self makeBtn:@"Set"   frame:CGRectMake(246, 112, 62, 32) color:UIColor.systemRedColor action:@selector(runHeapSet)];
     [self.panel addSubview:firstBtn];
     [self.panel addSubview:nextBtn];
+    [self.panel addSubview:setBtn];
 
-    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(12, 120, 296, 248)];
+    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(12, 152, 296, 248)];
     self.logView.backgroundColor = [UIColor colorWithWhite:0 alpha:0.4];
     self.logView.textColor = UIColor.whiteColor;
     self.logView.font = [UIFont fontWithName:@"Menlo" size:10.5];
@@ -409,11 +476,14 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
 
 - (void)runHeapWithNext:(BOOL)next {
     [self.heapInput resignFirstResponder];
-    double target = self.heapInput.text.doubleValue;
-    self.logView.text = [NSString stringWithFormat:@"Heap %@ scan for %.4f...\n", next ? @"NEXT" : @"FIRST", target];
+    double targetD = self.heapInput.text.doubleValue;
+    int64_t targetI = self.heapInput.text.longLongValue;
+    HeapScanType type = static_cast<HeapScanType>(self.typeSeg.selectedSegmentIndex);
+    NSString *tName = [self.typeSeg titleForSegmentAtIndex:type];
+    self.logView.text = [NSString stringWithFormat:@"Heap %@ (%@) scan for %@...\n", next ? @"NEXT" : @"FIRST", tName, self.heapInput.text];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        auto hits = ScanHeapDouble(target, next);
-        NSMutableString *out = [NSMutableString stringWithFormat:@"Found %zu double matches:\n", hits.size()];
+        auto hits = ScanHeap(targetD, targetI, type, next);
+        NSMutableString *out = [NSMutableString stringWithFormat:@"Found %zu %@ matches:\n", hits.size(), tName];
         for (size_t i = 0; i < hits.size() && i < 40; i++) {
             [out appendFormat:@"  0x%lx\n", (unsigned long)hits[i]];
         }
@@ -422,6 +492,19 @@ std::vector<uintptr_t> ScanHeapDouble(double target, bool nextScan) {
             self.logView.text = out;
         });
     });
+}
+
+- (void)runHeapSet {
+    [self.heapInput resignFirstResponder];
+    if (gHeapCandidates.empty() || gHeapCandidates.size() > 50) {
+        self.logView.text = [NSString stringWithFormat:@"Filter to <= 50 matches first (currently %zu).", gHeapCandidates.size()];
+        return;
+    }
+    double targetD = self.heapInput.text.doubleValue;
+    int64_t targetI = self.heapInput.text.longLongValue;
+    HeapScanType type = static_cast<HeapScanType>(self.typeSeg.selectedSegmentIndex);
+    size_t written = WriteHeapValue(targetD, targetI, type);
+    self.logView.text = [NSString stringWithFormat:@"Wrote %@ to %zu / %zu addresses.", self.heapInput.text, written, gHeapCandidates.size()];
 }
 
 - (void)copyReport {
