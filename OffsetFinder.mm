@@ -373,11 +373,13 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
     title.font = [UIFont boldSystemFontOfSize:14];
     [self.panel addSubview:title];
 
-    UIButton *startBtn = [self makeBtn:@"AOB Scan"  frame:CGRectMake(12,  38, 94, 34) color:UIColor.systemGreenColor action:@selector(runAOBScan)];
-    UIButton *saveBtn  = [self makeBtn:@"Dump Save" frame:CGRectMake(113, 38, 94, 34) color:UIColor.systemTealColor  action:@selector(runDumpSave)];
-    UIButton *copyBtn  = [self makeBtn:@"Copy"      frame:CGRectMake(214, 38, 94, 34) color:UIColor.systemBlueColor  action:@selector(copyReport)];
+    UIButton *startBtn = [self makeBtn:@"AOB"       frame:CGRectMake(12,  38, 70, 34) color:UIColor.systemGreenColor action:@selector(runAOBScan)];
+    UIButton *saveBtn  = [self makeBtn:@"Dump"      frame:CGRectMake(87,  38, 70, 34) color:UIColor.systemTealColor  action:@selector(runDumpSave)];
+    UIButton *maxBtn   = [self makeBtn:@"Max Slots" frame:CGRectMake(162, 38, 82, 34) color:UIColor.systemPinkColor  action:@selector(runMaxAllSlots)];
+    UIButton *copyBtn  = [self makeBtn:@"Copy"      frame:CGRectMake(249, 38, 59, 34) color:UIColor.systemBlueColor  action:@selector(copyReport)];
     [self.panel addSubview:startBtn];
     [self.panel addSubview:saveBtn];
+    [self.panel addSubview:maxBtn];
     [self.panel addSubview:copyBtn];
 
     self.typeSeg = [[UISegmentedControl alloc] initWithItems:@[@"Double", @"Smi64", @"Smi32", @"Int32"]];
@@ -471,6 +473,66 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
             self.logView.text = [NSString stringWithFormat:@"%@\nSaved: %@", out, path];
         });
     });
+}
+
+- (void)runMaxAllSlots {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSDictionary *defs = [ud dictionaryRepresentation];
+    NSMutableArray<NSString *> *slotKeys = [NSMutableArray array];
+    for (NSString *k in defs.allKeys) {
+        if ([k hasPrefix:@"flutter.hero_slot_"]) [slotKeys addObject:k];
+    }
+    [slotKeys sortUsingSelector:@selector(compare:)];
+
+    NSMutableString *log = [NSMutableString stringWithFormat:@"Found %lu hero slots:\n", (unsigned long)slotKeys.count];
+    int updated = 0;
+    for (NSString *k in slotKeys) {
+        id raw = defs[k];
+        if (![raw isKindOfClass:[NSString class]]) continue;
+        NSData *d = [(NSString *)raw dataUsingEncoding:NSUTF8StringEncoding];
+        if (!d) continue;
+        NSError *err = nil;
+        NSMutableDictionary *json = [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:&err];
+        if (![json isKindOfClass:[NSMutableDictionary class]] || err) continue;
+
+        if ([json[@"tb"] isKindOfClass:[NSMutableArray class]] && [json[@"tb"] count] > 1) {
+            json[@"tb"][1] = @999999999; // Than Thiet
+        }
+        if ([json[@"eg"] isKindOfClass:[NSMutableArray class]] && [json[@"eg"] count] > 12) {
+            json[@"eg"][11] = @999999999; // Tinh Thach
+            json[@"eg"][12] = @999999999; // Hung Thu Tinh Phach
+        }
+        if (json[@"shards"]) json[@"shards"] = @999999999;
+        if (json[@"gold"])   json[@"gold"]   = @999999999999LL;
+        if ([json[@"th"] isKindOfClass:[NSMutableArray class]] && [json[@"th"] count] > 0) {
+            json[@"th"][0] = @999999999;
+        }
+        if ([json[@"pe"] isKindOfClass:[NSMutableArray class]] && [json[@"pe"] count] > 0) {
+            json[@"pe"][0] = @999999999;
+        }
+        if ([json[@"tk"] isKindOfClass:[NSMutableArray class]] && [json[@"tk"] count] > 0) {
+            json[@"tk"][0] = @999999999;
+        }
+        if ([json[@"arena"] isKindOfClass:[NSMutableArray class]] && [json[@"arena"] count] > 1) {
+            json[@"arena"][1] = @999999999;
+        }
+        if ([json[@"sect"] isKindOfClass:[NSMutableArray class]] && [json[@"sect"] count] > 2) {
+            json[@"sect"][1] = @999999999;
+            json[@"sect"][2] = @999999999;
+        }
+
+        NSData *outData = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
+        if (outData) {
+            NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
+            [ud setObject:outStr forKey:k];
+            updated++;
+            [log appendFormat:@"• %@ (%@): MAXED\n", k, json[@"name"] ?: @"?"];
+        }
+    }
+    [ud synchronize];
+    [log appendFormat:@"\nUpdated %d slots.\nForce-close & reopen game (or switch slot) to load.", updated];
+    self.lastReport = log;
+    self.logView.text = log;
 }
 
 - (void)runDumpSave {
