@@ -521,6 +521,10 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
             json[@"sect"][2] = @999999999;
         }
 
+        if (json[@"savedAt"]) {
+            json[@"savedAt"] = @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0));
+        }
+
         NSData *outData = [NSJSONSerialization dataWithJSONObject:json options:0 error:nil];
         if (outData) {
             NSString *outStr = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding];
@@ -530,9 +534,12 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
         }
     }
     [ud synchronize];
-    [log appendFormat:@"\nUpdated %d slots.\nForce-close & reopen game (or switch slot) to load.", updated];
+    [log appendFormat:@"\nUpdated %d slots.\nExiting in 1s to lock save...", updated];
     self.lastReport = log;
     self.logView.text = log;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        exit(0);
+    });
 }
 
 - (void)runDumpSave {
@@ -626,7 +633,7 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         auto hits = ScanHeap(targetD, targetI, type, next);
         NSMutableString *out = [NSMutableString stringWithFormat:@"Found %zu %@ matches:\n", hits.size(), tName];
-        for (size_t i = 0; i < hits.size() && i < 40; i++) {
+        for (size_t i = 0; i < hits.size() && i < 100; i++) {
             [out appendFormat:@"  0x%lx\n", (unsigned long)hits[i]];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -638,8 +645,8 @@ size_t WriteHeapValue(double targetD, int64_t targetI, HeapScanType type) {
 
 - (void)runHeapSet {
     [self.heapInput resignFirstResponder];
-    if (gHeapCandidates.empty() || gHeapCandidates.size() > 50) {
-        self.logView.text = [NSString stringWithFormat:@"Filter to <= 50 matches first (currently %zu).", gHeapCandidates.size()];
+    if (gHeapCandidates.empty() || gHeapCandidates.size() > 500) {
+        self.logView.text = [NSString stringWithFormat:@"Filter to <= 500 matches first (currently %zu).", gHeapCandidates.size()];
         return;
     }
     double targetD = self.heapInput.text.doubleValue;
